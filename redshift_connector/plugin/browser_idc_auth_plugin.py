@@ -19,6 +19,7 @@ from redshift_connector.plugin.common_credentials_provider import (
     CommonCredentialsProvider,
 )
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 _logger: logging.Logger = logging.getLogger(__name__)
@@ -114,6 +115,26 @@ class BrowserIdcAuthPlugin(CommonCredentialsProvider):
                 "IdC authentication failed: The idc_region must be included in the connection parameters."
             )
 
+    def get_plugin_specific_cache_key(self: "BrowserIdcAuthPlugin") -> str:
+        """
+        The Identity Center instance and region decide which directory authenticates this
+        connection, so they determine the token that is resolved.
+        :return: str.
+        """
+        return encode_cache_key((self.issuer_url, self.idc_region, self.idc_client_display_name))
+
+    def get_register_client_cache_key(self: "BrowserIdcAuthPlugin") -> str:
+        """
+        Returns the key under which a client registration is cached.
+
+        The key covers every parameter the registration request is built from, so a registration
+        obtained for one Identity Center instance, region, listen port or client name is not
+        served to a connection asking for another. The components are encoded rather than joined
+        because an issuer URL legitimately contains the ':' that would otherwise separate them.
+        :return: str.
+        """
+        return encode_cache_key((self.issuer_url, self.idc_region, self.listen_port, self.idc_client_display_name))
+
     def get_auth_token(self: "BrowserIdcAuthPlugin") -> str:
         """
         Returns the auth token as per plugin specific implementation.
@@ -156,7 +177,7 @@ class BrowserIdcAuthPlugin(CommonCredentialsProvider):
             The register client result from IdC
         """
         _logger.debug("BrowserIdcAuthPlugin.register_client")
-        register_client_cache_key: str = f"{self.idc_client_display_name}:{self.idc_region}:{self.listen_port}"
+        register_client_cache_key: str = self.get_register_client_cache_key()
 
         if (
             register_client_cache_key in self.register_client_cache

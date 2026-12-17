@@ -8,6 +8,7 @@ import urllib.parse
 from redshift_connector.error import InterfaceError
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -33,6 +34,20 @@ class BrowserSamlCredentialsProvider(SamlCredentialsProvider):
 
         self.idp_response_timeout = info.idp_response_timeout
         self.listen_port = info.listen_port
+
+    def get_plugin_specific_cache_key(self: "BrowserSamlCredentialsProvider") -> str:
+        """
+        ``login_url`` is the identity provider this connection authenticates against, so it
+        determines which credentials it resolves.
+
+        ``idp_response_timeout`` and ``listen_port`` are deliberately absent: they configure the
+        local listener that receives the response rather than selecting which response is
+        returned.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key((self.login_url,))
 
     # Required method to grab the SAML Response. Used in base class to refresh temporary credentials.
     def get_saml_assertion(self: "BrowserSamlCredentialsProvider") -> str:

@@ -2,7 +2,11 @@ import typing
 
 from redshift_connector.error import InterfaceError
 
-# Microsoft IdP host constants
+# Microsoft IdP host constants.
+#
+# The Azure plugins key their credential caches on the host these select, relying on none of
+# them containing ':' so that a host cannot be confused with azure_utils'
+# UNRESOLVED_PARTITION_PREFIX. Keep them bare host names - do not append a port.
 MICROSOFT_COMMERCIAL_HOST = "login.microsoftonline.com"
 MICROSOFT_IDP_HOSTS = {"us-gov": "login.microsoftonline.us", "cn": "login.chinacloudapi.cn"}
 

@@ -6,6 +6,7 @@ from redshift_connector.error import InterfaceError
 from redshift_connector.plugin.credential_provider_constants import okta_headers
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -27,6 +28,16 @@ class OktaCredentialsProvider(SamlCredentialsProvider):
         super().add_parameter(info)
         self.app_id = info.app_id
         self.app_name = info.app_name
+
+    def get_plugin_specific_cache_key(self: "OktaCredentialsProvider") -> str:
+        """
+        ``app_id`` and ``app_name`` form the URL the assertion is requested from, so they select
+        the Okta application that resolves this connection's credentials.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key((self.app_id, self.app_name))
 
     def get_saml_assertion(self: "OktaCredentialsProvider") -> str:
         _logger.debug("OktaCredentialsProvider.get_saml_assertion")

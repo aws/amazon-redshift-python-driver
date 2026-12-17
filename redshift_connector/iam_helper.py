@@ -3,7 +3,6 @@ import enum
 import logging
 import typing
 
-from dateutil.tz import tzutc
 from packaging.version import Version
 
 from redshift_connector.auth.aws_credentials_provider import AWSCredentialsProvider
@@ -20,6 +19,8 @@ from redshift_connector.plugin.i_native_plugin import INativePlugin
 from redshift_connector.plugin.i_plugin import IPlugin
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
+from redshift_connector.utils.credentials_cache import CredentialsCache, has_expired
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ class IamHelper(IdpAuthHelper):
                 )
             ) and IdpAuthHelper.get_pkg_version("boto3") >= Version("1.24.5")
 
-    credentials_cache: typing.Dict[str, dict] = {}
+    credentials_cache: CredentialsCache = CredentialsCache()
 
     @staticmethod
     def get_cluster_credentials_api_type(
@@ -238,43 +239,82 @@ class IamHelper(IdpAuthHelper):
             IamHelper.set_cluster_host_and_port(provider, info)
 
     @staticmethod
-    def get_credentials_cache_key(info: RedshiftProperty, cred_provider: typing.Union[IPlugin, AWSCredentialsProvider]):
-        db_groups: str = ""
+    def get_credentials_cache_key(
+        info: RedshiftProperty, cred_provider: typing.Union[IPlugin, AWSCredentialsProvider]
+    ) -> str:
+        """
+        Builds the key under which the temporary Redshift credentials for this connection are
+        cached.
+
+        The components are encoded and digested rather than joined on a separator. Several of
+        them are values the caller chooses and may themselves contain the separator, so a joined
+        key lets one field absorb its neighbour; dropping the empty ones, as a joined key must
+        to stay readable, lets the remaining fields shift position. Some are credentials, and
+        the cache lives for as long as the module is loaded.
+
+        :param info: the connection properties the request is built from
+        :type info: RedshiftProperty
+        :param cred_provider: the provider resolving the credentials the request is made with
+        :type cred_provider: typing.Union[IPlugin, AWSCredentialsProvider]
+        :return: a fixed-length hexadecimal key, carrying no component in clear
+        :rtype: str
+        """
+        db_groups: typing.List[str] = []
 
         if len(info.db_groups) > 0:
-            info.put("db_groups", sorted(info.db_groups))
-            db_groups = ",".join(info.db_groups)
+            # Sorted for the key only: two connections naming the same groups in a different
+            # order resolve the same credentials, so they share an entry. The request is built
+            # from info.db_groups, in the order the caller supplied.
+            db_groups = sorted(info.db_groups)
 
         cred_key: str = ""
 
         if cred_provider:
             cred_key = str(cred_provider.get_cache_key())
 
-        return ";".join(
-            filter(
-                None,
-                (
-                    cred_key,
-                    typing.cast(str, info.db_user if info.db_user else info.user_name),
-                    info.db_name,
-                    db_groups,
-                    typing.cast(str, info.serverless_acct_id if info._is_serverless else info.cluster_identifier),
-                    typing.cast(
-                        str, info.serverless_work_group if info._is_serverless and info.serverless_work_group else ""
-                    ),
-                    str(info.auto_create),
-                    str(info.duration),
-                    # v2 api parameters
-                    info.preferred_role,
-                    info.web_identity_token,
-                    info.role_arn,
-                    info.role_session_name,
-                    # providers
-                    info.profile,
-                    info.access_key_id,
-                    info.secret_access_key,
-                    info.session_token,
+        return encode_cache_key(
+            (
+                # Describes the credentials this request is made with: the same database user on
+                # the same cluster can be requested with different provider credentials, and the
+                # results are not interchangeable.
+                cred_key,
+                # A provider named by the connection decides which credentials are resolved, so
+                # two connections naming different ones must not share an entry.
+                info.credentials_provider,
+                typing.cast(str, info.db_user if info.db_user else info.user_name),
+                info.db_name,
+                db_groups,
+                typing.cast(str, info.serverless_acct_id if info._is_serverless else info.cluster_identifier),
+                typing.cast(
+                    str, info.serverless_work_group if info._is_serverless and info.serverless_work_group else None
                 ),
+                info.auto_create,
+                info.duration,
+                # host and is_cname take part because the request is scoped by them on the
+                # custom domain path, where CustomDomainName is sent in place of the cluster
+                # identifier.
+                info.host,
+                info.is_cname,
+                # Select the regional endpoint, and with it the partition, that issues and
+                # authorizes the request. A result obtained through one is not valid for a
+                # connection pointed at another. These do not scope the key to an account: that
+                # follows from the signing credentials and the cluster or workgroup named above.
+                info.region,
+                info.endpoint_url,
+                # Decide which get-credentials API set_cluster_credentials calls, and hence
+                # which of the parameters here take part in the request it builds.
+                info._is_serverless,
+                info.group_federation,
+                # Parameters belonging to the v2 get-credentials request shapes.
+                info.preferred_role,
+                info.web_identity_token,
+                info.role_arn,
+                info.role_session_name,
+                # The AWS credential source the request is signed with.
+                info.profile,
+                info.access_key_id,
+                info.secret_access_key,
+                info.session_token,
             )
         )
 
@@ -430,11 +470,13 @@ class IamHelper(IdpAuthHelper):
 
             _logger.debug(
                 "Searching credential cache for temporary AWS credentials. Found: %s Expiration: %s",
-                bool(cache_key in IamHelper.credentials_cache),
-                cred["Expiration"] if cred is not None else "N/A",
+                cred is not None,
+                cred.get("Expiration", "N/A") if cred is not None else "N/A",
             )
 
-        if cred is None or typing.cast(datetime.datetime, cred["Expiration"]) < datetime.datetime.now(tz=tzutc()):
+        # The cache's own predicate, so an entry it is willing to store is one this path can
+        # read: it tolerates an expiration carrying no timezone.
+        if cred is None or has_expired(cred):
             # retries will occur by default ref:
             # https://boto3.amazonaws.com/v1/documentation/api/latest/guide/retries.html#legacy-retry-mode
             _logger.debug("Credentials expired or not found...requesting from boto")

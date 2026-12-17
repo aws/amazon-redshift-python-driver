@@ -8,6 +8,7 @@ from redshift_connector.plugin.i_native_plugin import INativePlugin
 from redshift_connector.plugin.idp_credentials_provider import IdpCredentialsProvider
 from redshift_connector.plugin.native_token_holder import NativeTokenHolder
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_provider_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -86,5 +87,29 @@ class CommonCredentialsProvider(INativePlugin, IdpCredentialsProvider):
     def get_sub_type(self: "CommonCredentialsProvider") -> int:
         return IamHelper.IDC_PLUGIN
 
-    def get_cache_key(self: "CommonCredentialsProvider") -> str:
+    def get_cache_key_components(self: "CommonCredentialsProvider") -> typing.List[typing.Any]:
+        """
+        Returns the connection parameters that determine which credentials this provider
+        resolves. A cached entry may only be reused by a connection whose components all match.
+
+        Subclasses that accept additional parameters should override
+        :func:`get_plugin_specific_cache_key`, or override this method and append to the list
+        returned by ``super().get_cache_key_components()``.
+
+        :return: the credential-determining components, which may contain ``None`` entries
+        :rtype: typing.List[typing.Any]
+        """
+        return []
+
+    def get_plugin_specific_cache_key(self: "CommonCredentialsProvider") -> str:
+        """
+        Returns the subclass's contribution to the credential cache key: an encoding of the
+        parameters it accepts in addition to those of this base class.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
         return ""
+
+    def get_cache_key(self: "CommonCredentialsProvider") -> str:
+        return encode_provider_key(self, self.get_cache_key_components(), self.get_plugin_specific_cache_key())

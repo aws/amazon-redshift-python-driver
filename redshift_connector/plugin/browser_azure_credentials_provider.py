@@ -6,11 +6,15 @@ import socket
 import typing
 
 from redshift_connector.error import InterfaceError
-from redshift_connector.plugin.azure_utils import validate_idp_partition
+from redshift_connector.plugin.azure_utils import (
+    requested_microsoft_idp_host,
+    validate_idp_partition,
+)
 from redshift_connector.plugin.credential_provider_constants import azure_headers
 from redshift_connector.plugin.plugin_utils import get_microsoft_idp_host
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -56,6 +60,29 @@ class BrowserAzureCredentialsProvider(SamlCredentialsProvider):
         self.idp_partition = validate_idp_partition(info.idp_partition)
 
         self.idp_response_timeout = info.idp_response_timeout
+
+    def get_plugin_specific_cache_key(self: "BrowserAzureCredentialsProvider") -> str:
+        """
+        The tenant, client and partition together select the Azure application and directory the
+        assertion is requested from, so they determine which credentials this connection
+        resolves.
+
+        ``listen_port`` is deliberately absent, and must stay so: ``get_listen_socket`` assigns
+        it from the socket the operating system hands out partway through ``refresh()``, so a
+        key containing it would differ between the lookup in ``get_credentials`` and the store
+        in ``refresh``, and the read that follows the store would not find its own entry.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key(
+            (
+                self.idp_tenant,
+                self.client_id,
+                # The host the partition selects, not the raw value.
+                requested_microsoft_idp_host(self.idp_partition),
+            )
+        )
 
     # Required method to grab the SAML Response. Used in base class to refresh temporary credentials.
     def get_saml_assertion(self: "BrowserAzureCredentialsProvider") -> str:

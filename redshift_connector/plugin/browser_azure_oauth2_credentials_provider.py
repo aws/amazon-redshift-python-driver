@@ -4,11 +4,15 @@ import typing
 from enum import Enum
 
 from redshift_connector.error import InterfaceError
-from redshift_connector.plugin.azure_utils import validate_idp_partition
+from redshift_connector.plugin.azure_utils import (
+    requested_microsoft_idp_host,
+    validate_idp_partition,
+)
 from redshift_connector.plugin.credential_provider_constants import azure_headers
 from redshift_connector.plugin.jwt_credentials_provider import JwtCredentialsProvider
 from redshift_connector.plugin.plugin_utils import get_microsoft_idp_host
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 if typing.TYPE_CHECKING:
     from redshift_connector.plugin.i_native_plugin import INativePlugin
@@ -91,8 +95,28 @@ class BrowserAzureOAuth2CredentialsProvider(JwtCredentialsProvider):
         jwt_assertion: str = self.extract_jwt_assertion(content)
         return jwt_assertion
 
-    def get_cache_key(self: "BrowserAzureOAuth2CredentialsProvider") -> str:
-        return "{}{}".format(self.idp_tenant if self.idp_tenant else "", self.client_id if self.client_id else "")
+    def get_plugin_specific_cache_key(self: "BrowserAzureOAuth2CredentialsProvider") -> str:
+        """
+        The tenant, client and partition together select the Azure application and directory the
+        token is requested from, and ``scope`` is sent in the token request, so all of them
+        determine which token comes back.
+
+        ``listen_port`` and ``idp_response_timeout`` are deliberately absent: they configure the
+        local listener that receives the response rather than selecting which response is
+        returned.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key(
+            (
+                self.idp_tenant,
+                self.client_id,
+                # The host the partition selects, not the raw value.
+                requested_microsoft_idp_host(self.idp_partition),
+                self.scope,
+            )
+        )
 
     def run_server(
         self: "BrowserAzureOAuth2CredentialsProvider",

@@ -5,6 +5,7 @@ import typing
 from redshift_connector.error import InterfaceError
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -16,6 +17,9 @@ class PingCredentialsProvider(SamlCredentialsProvider):
     for setup instructions.
     """
 
+    #: Used when no partner SpId was supplied. Already in encoded form.
+    DEFAULT_PARTNER_SP_ID: str = "urn%3Aamazon%3Awebservices"
+
     def __init__(self: "PingCredentialsProvider") -> None:
         super().__init__()
         self.partner_sp_id: typing.Optional[str] = None
@@ -23,6 +27,35 @@ class PingCredentialsProvider(SamlCredentialsProvider):
     def add_parameter(self: "PingCredentialsProvider", info: RedshiftProperty) -> None:
         super().add_parameter(info)
         self.partner_sp_id = info.partner_sp_id
+
+    def get_requested_partner_sp_id(self: "PingCredentialsProvider") -> str:
+        """
+        Returns the partner SpId as it is placed in the request URL: the AWS default when none
+        was supplied.
+
+        Both the URL and the cache key are built from this, so the key describes the request
+        that was actually made and leaving ``partner_spid`` unset does not occupy a separate
+        entry from setting it to the default. The result is deliberately not written back to
+        ``partner_sp_id``: that field reaches the key through this method, so rewriting it would
+        make the key used to store an entry differ from the key used to look it up.
+
+        :return: the partner SpId to request
+        :rtype: str
+        """
+        if self.partner_sp_id is None:
+            return PingCredentialsProvider.DEFAULT_PARTNER_SP_ID
+
+        return self.partner_sp_id
+
+    def get_plugin_specific_cache_key(self: "PingCredentialsProvider") -> str:
+        """
+        ``partner_spid`` names the service provider the assertion is requested for, so it
+        determines which credentials this connection resolves.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key((self.get_requested_partner_sp_id(),))
 
     # Required method to grab the SAML Response. Used in base class to refresh temporary credentials.
     def get_saml_assertion(self: "PingCredentialsProvider") -> str:
@@ -33,11 +66,8 @@ class PingCredentialsProvider(SamlCredentialsProvider):
         self.check_required_parameters()
 
         with requests.Session() as session:
-            if self.partner_sp_id is None:
-                self.partner_sp_id = "urn%3Aamazon%3Awebservices"
-
             url: str = "https://{host}:{port}/idp/startSSO.ping?PartnerSpId={sp_id}".format(
-                host=self.idp_host, port=str(self.idpPort), sp_id=self.partner_sp_id
+                host=self.idp_host, port=str(self.idpPort), sp_id=self.get_requested_partner_sp_id()
             )
 
             try:

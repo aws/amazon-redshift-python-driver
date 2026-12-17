@@ -7,6 +7,7 @@ from redshift_connector.credentials_holder import (
     AWSProfileCredentialsHolder,
 )
 from redshift_connector.error import InterfaceError
+from redshift_connector.utils.cache_key_encoder import encode_provider_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -22,25 +23,33 @@ class AWSCredentialsProvider:
     """
 
     def __init__(self: "AWSCredentialsProvider") -> None:
-        self.cache: typing.Dict[int, typing.Union[AWSDirectCredentialsHolder, AWSProfileCredentialsHolder]] = {}
+        self.cache: typing.Dict[str, typing.Union[AWSDirectCredentialsHolder, AWSProfileCredentialsHolder]] = {}
 
         self.access_key_id: typing.Optional[str] = None
         self.secret_access_key: typing.Optional[str] = None
         self.session_token: typing.Optional[str] = None
         self.profile: typing.Optional["boto3.Session"] = None
 
-    def get_cache_key(self: "AWSCredentialsProvider") -> int:
+    def get_cache_key(self: "AWSCredentialsProvider") -> str:
         """
-        Creates a cache key using the hash of either the end-user provided AWS credential information.
+        Creates a cache key from the end-user provided AWS credential information.
+
+        Every value the :class:`boto3.Session` is built from takes part, so a cached session is
+        only reused by a request that would build the same one. The components are encoded and
+        digested rather than joined, so that none of them can absorb its neighbour and the
+        secret ones are not retained as dictionary keys.
 
         Returns
         -------
-        An `int` hash representation of the non-secret portion of credential information: `int`
+        A fixed-length hexadecimal key: `str`
         """
-        if self.profile:
-            return hash(self.profile)
-        else:
-            return hash(self.access_key_id)
+        # The branch matches the one in refresh(), so the key always describes the session that
+        # was actually built: a profile is used whenever one was supplied, in which case the
+        # access keys play no part.
+        if self.profile is not None:
+            return encode_provider_key(self, (self.profile,))
+
+        return encode_provider_key(self, (self.access_key_id, self.secret_access_key, self.session_token))
 
     def get_credentials(
         self: "AWSCredentialsProvider",
@@ -52,7 +61,7 @@ class AWSCredentialsProvider:
         -------
         An `AWSCredentialsHolder` object containing end-user specified AWS credential information: :class`ABCAWSCredentialsHolder`
         """
-        key: int = self.get_cache_key()
+        key: str = self.get_cache_key()
         if key not in self.cache:
             try:
                 self.refresh()

@@ -4,6 +4,7 @@ import typing
 
 from redshift_connector.error import InterfaceError
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -20,12 +21,22 @@ class AdfsCredentialsProvider(SamlCredentialsProvider):
 
     def __init__(self: "AdfsCredentialsProvider") -> None:
         super().__init__()
-        self.login_to_rp: typing.Optional[str]
+        self.login_to_rp: typing.Optional[str] = None
 
     def add_parameter(self: "AdfsCredentialsProvider", info: "RedshiftProperty") -> None:
         super().add_parameter(info)
         # The value of parameter login_to_rp
         self.login_to_rp = info.login_to_rp
+
+    def get_plugin_specific_cache_key(self: "AdfsCredentialsProvider") -> str:
+        """
+        ``login_to_rp`` names the relying party the assertion is requested for, so it determines
+        which credentials this connection resolves.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return encode_cache_key((self.login_to_rp,))
 
     # Required method to grab the SAML Response. Used in base class to refresh temporary credentials.
     def get_saml_assertion(self: "AdfsCredentialsProvider") -> typing.Optional[str]:

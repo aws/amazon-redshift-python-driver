@@ -159,7 +159,9 @@ def testWrongCredentialsProvider(idp_arg):
 
 
 @pytest.mark.parametrize("idp_arg", NON_BROWSER_IDP, indirect=True)
-def use_cached_temporary_credentials(idp_arg):
+def test_uses_cached_temporary_credentials(idp_arg):
+    skip_if_okta(idp_arg)
+
     # ensure nothing is in the credential cache
     redshift_connector.IamHelper.credentials_cache.clear()
 
@@ -167,7 +169,9 @@ def use_cached_temporary_credentials(idp_arg):
         pass
 
     assert len(redshift_connector.IamHelper.credentials_cache) == 1
-    first_cred_cache_entry = redshift_connector.IamHelper.credentials_cache.popitem()
+    # Read without removing, so the second connect is served from the cache rather than
+    # repopulating an entry this test took out.
+    first_cred_cache_entry = dict(redshift_connector.IamHelper.credentials_cache)
 
     with redshift_connector.connect(**idp_arg):
         pass
@@ -175,7 +179,7 @@ def use_cached_temporary_credentials(idp_arg):
     # we should have used the temporary credentials retrieved in first AWS API call, verify cache still
     # holds these
     assert len(redshift_connector.IamHelper.credentials_cache) == 1
-    assert first_cred_cache_entry == redshift_connector.IamHelper.credentials_cache.popitem()
+    assert first_cred_cache_entry == dict(redshift_connector.IamHelper.credentials_cache)
 
 
 @pytest.mark.parametrize("idp_arg", NON_BROWSER_IDP, indirect=True)

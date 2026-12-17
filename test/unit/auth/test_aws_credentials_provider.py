@@ -10,6 +10,7 @@ from redshift_connector.auth.aws_credentials_provider import (
 )
 from redshift_connector.credentials_holder import AWSProfileCredentialsHolder
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_provider_key
 
 
 def _make_aws_credentials_obj_with_profile() -> AWSCredentialsProvider:
@@ -56,12 +57,61 @@ def test_create_aws_credentials_provider_with_credentials() -> None:
 
 def test_get_cache_key_with_profile() -> None:
     cred_provider: AWSCredentialsProvider = _make_aws_credentials_obj_with_profile()
-    assert cred_provider.get_cache_key() == hash(cred_provider.profile)
+    assert cred_provider.get_cache_key() == encode_provider_key(cred_provider, ("myProfile",))
 
 
 def test_get_cache_key_with_credentials() -> None:
     cred_provider: AWSCredentialsProvider = _make_aws_credentials_obj_with_credentials()
-    assert cred_provider.get_cache_key() == hash("my_access")
+    assert cred_provider.get_cache_key() == encode_provider_key(cred_provider, ("my_access", "my_secret", "my_session"))
+
+
+def test_get_cache_key_covers_every_credential_component() -> None:
+    """A session is built from all three values, so all three must select the cache entry."""
+    base: AWSCredentialsProvider = _make_aws_credentials_obj_with_credentials()
+
+    for attribute in ("access_key_id", "secret_access_key", "session_token"):
+        other: AWSCredentialsProvider = _make_aws_credentials_obj_with_credentials()
+        setattr(other, attribute, "other_value")
+
+        assert other.get_cache_key() != base.get_cache_key(), attribute
+
+
+def test_get_cache_key_retains_no_credential_in_clear() -> None:
+    cred_provider: AWSCredentialsProvider = _make_aws_credentials_obj_with_credentials()
+    key: str = cred_provider.get_cache_key()
+
+    assert len(key) == 64
+    int(key, 16)
+
+    for secret in ("my_access", "my_secret", "my_session"):
+        assert secret not in key
+
+
+def test_get_cache_key_keys_on_the_profile_whenever_one_was_supplied() -> None:
+    """refresh() prefers any supplied profile, so the key must describe that same session."""
+    cred_provider: AWSCredentialsProvider = AWSCredentialsProvider()
+    properties: RedshiftProperty = RedshiftProperty()
+    properties.profile = ""
+    properties.access_key_id = "my_access"
+    properties.secret_access_key = "my_secret"
+    cred_provider.add_parameter(properties)
+
+    assert cred_provider.get_cache_key() == encode_provider_key(cred_provider, ("",))
+
+
+def test_get_cache_key_distinguishes_profile_from_access_key() -> None:
+    """A profile name and an access key id are different parameters, so they key differently."""
+    with_profile: AWSCredentialsProvider = AWSCredentialsProvider()
+    profile_props: RedshiftProperty = RedshiftProperty()
+    profile_props.profile = "shared"
+    with_profile.add_parameter(profile_props)
+
+    with_keys: AWSCredentialsProvider = AWSCredentialsProvider()
+    key_props: RedshiftProperty = RedshiftProperty()
+    key_props.access_key_id = "shared"
+    with_keys.add_parameter(key_props)
+
+    assert with_profile.get_cache_key() != with_keys.get_cache_key()
 
 
 def test_get_credentials_checks_cache_first(mocker) -> None:
@@ -102,9 +152,11 @@ def test_refresh_uses_profile_if_present(mocker) -> None:
     with patch("boto3.Session", return_value=mocked_boto_session):
         cred_provider.refresh()
 
-        assert hash("myProfile") in cred_provider.cache
-        assert isinstance(cred_provider.cache[hash("myProfile")], AWSProfileCredentialsHolder)
-        assert typing.cast(AWSProfileCredentialsHolder, cred_provider.cache[hash("myProfile")]).profile == "myProfile"
+        cache_key: str = cred_provider.get_cache_key()
+
+        assert cache_key in cred_provider.cache
+        assert isinstance(cred_provider.cache[cache_key], AWSProfileCredentialsHolder)
+        assert typing.cast(AWSProfileCredentialsHolder, cred_provider.cache[cache_key]).profile == "myProfile"
 
 
 def test_refresh_uses_credentials_if_present(mocker) -> None:
@@ -114,16 +166,10 @@ def test_refresh_uses_credentials_if_present(mocker) -> None:
     with patch("boto3.Session", return_value=mocked_boto_session):
         cred_provider.refresh()
 
-        assert hash("my_access") in cred_provider.cache
-        assert isinstance(cred_provider.cache[hash("my_access")], AWSDirectCredentialsHolder)
-        assert (
-            typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[hash("my_access")]).access_key_id == "my_access"
-        )
-        assert (
-            typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[hash("my_access")]).secret_access_key
-            == "my_secret"
-        )
-        assert (
-            typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[hash("my_access")]).session_token
-            == "my_session"
-        )
+        cache_key: str = cred_provider.get_cache_key()
+
+        assert cache_key in cred_provider.cache
+        assert isinstance(cred_provider.cache[cache_key], AWSDirectCredentialsHolder)
+        assert typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[cache_key]).access_key_id == "my_access"
+        assert typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[cache_key]).secret_access_key == "my_secret"
+        assert typing.cast(AWSDirectCredentialsHolder, cred_provider.cache[cache_key]).session_token == "my_session"

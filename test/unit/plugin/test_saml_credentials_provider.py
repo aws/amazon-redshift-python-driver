@@ -28,15 +28,43 @@ def test_default_parameters_saml_credentials_provider() -> None:
 
 def test_get_cache_key_format_as_expected() -> None:
     scp, _ = make_valid_saml_credentials_provider()
-    expected_cache_key: str = "{username}{password}{idp_host}{idp_port}{duration}{preferred_role}".format(
-        username=scp.user_name,
-        password=scp.password,
-        idp_host=scp.idp_host,
-        idp_port=scp.idpPort,
-        duration=scp.duration,
-        preferred_role=scp.preferred_role,
-    )
-    assert scp.get_cache_key() == expected_cache_key
+    cache_key: str = scp.get_cache_key()
+
+    # A fixed-length hexadecimal digest, so no component can appear in the key as supplied,
+    # whatever its length. The absence of this password follows from the alphabet rather than
+    # from the digest, since a non-hexadecimal string cannot appear in hexadecimal output; what
+    # pins the digest is test_cache_key_encoder.py, which holds the key at 64 characters for
+    # inputs far longer than that.
+    assert len(cache_key) == 64
+    int(cache_key, 16)
+    assert typing.cast(str, scp.password) == "hunter2"
+    assert typing.cast(str, scp.password) not in cache_key
+
+    assert scp.get_cache_key() == cache_key
+
+
+@pytest.mark.parametrize(
+    "attribute, value",
+    [
+        ("user_name", "someone_else"),
+        ("password", "correct horse"),
+        ("idp_host", "other.example.com"),
+        ("idpPort", 8443),
+        ("duration", 1800),
+        ("preferred_role", "arn:aws:iam::123456789012:role/other"),
+        ("db_user", "other_db_user"),
+        ("region", "us-west-2"),
+        ("principal", "arn:aws:iam::123456789012:saml-provider/other"),
+        ("ssl_insecure", True),
+    ],
+)
+def test_get_cache_key_covers_each_base_component(attribute: str, value: typing.Any) -> None:
+    """Every component the base class contributes has to move the key on its own."""
+    baseline, _ = make_valid_saml_credentials_provider()
+    varied, _ = make_valid_saml_credentials_provider()
+    setattr(varied, attribute, value)
+
+    assert varied.get_cache_key() != baseline.get_cache_key()
 
 
 def test_get_credentials_uses_cache_when_exists(mocker) -> None:

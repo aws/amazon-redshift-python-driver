@@ -9,6 +9,7 @@ from redshift_connector.plugin.common_credentials_provider import (
     CommonCredentialsProvider,
 )
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_cache_key
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 _logger: logging.Logger = logging.getLogger(__name__)
@@ -43,6 +44,14 @@ class IdpTokenAuthPlugin(CommonCredentialsProvider):
         # Reference to RedshiftProperty for cluster info
         self.redshift_property: typing.Optional[RedshiftProperty] = None
 
+        # The cluster context as supplied on the connection, captured in add_parameter so that
+        # the cache key is built from a snapshot rather than from the live RedshiftProperty. The
+        # token-resolving paths below deliberately keep reading the live object.
+        self.keyed_host: typing.Optional[str] = None
+        self.keyed_cluster_identifier: typing.Optional[str] = None
+        self.keyed_serverless_work_group: typing.Optional[str] = None
+        self.keyed_is_serverless: typing.Optional[bool] = None
+
         # Default credentials provider (lazily initialized)
         self._default_credentials_provider: typing.Optional[boto3.Session] = None
 
@@ -54,6 +63,14 @@ class IdpTokenAuthPlugin(CommonCredentialsProvider):
 
         # Store reference to RedshiftProperty for cluster info access
         self.redshift_property = info
+
+        # Snapshot the cluster context the cache key is built from. Reading it off the live
+        # RedshiftProperty at key-build time would make the key depend on when it was asked
+        # for, and so let the key used to store an entry differ from the one used to look it up.
+        self.keyed_host = info.host
+        self.keyed_cluster_identifier = info.cluster_identifier
+        self.keyed_serverless_work_group = info.serverless_work_group
+        self.keyed_is_serverless = info._is_serverless
 
         # Only direct token flow will have token parameter
         self.token = info.token
@@ -306,8 +323,35 @@ class IdpTokenAuthPlugin(CommonCredentialsProvider):
                 f"IdC authentication failed when retrieving subject token: {str(e)}"
             )
 
-    def get_cache_key(self: "IdpTokenAuthPlugin") -> str:  # type: ignore
-        pass
+    def get_plugin_specific_cache_key(self: "IdpTokenAuthPlugin") -> str:
+        """
+        The token or the AWS credentials are supplied directly as connection parameters, so they
+        are what determine the identity this connection resolves. They take part in the key
+        along with the endpoint and the cluster context the credentials are exchanged against.
+
+        The cluster context takes part because on the identity-enhanced and default-credentials
+        paths the minted token is scoped to the cluster or workgroup it names, so two
+        connections differing only in one of those resolve different tokens. It is read from the
+        snapshot taken in :func:`add_parameter`, not from the live ``RedshiftProperty``, so that
+        the key does not depend on when it was asked for.
+
+        ``token_type`` is deliberately absent: it labels the token for the startup message rather
+        than determining which token is minted.
+        """
+        return encode_cache_key(
+            (
+                self.token,
+                self.access_key_id,
+                self.secret_access_key,
+                self.session_token,
+                self.endpoint_url,
+                self.region,
+                self.keyed_host,
+                self.keyed_cluster_identifier,
+                self.keyed_serverless_work_group,
+                self.keyed_is_serverless,
+            )
+        )
 
     def get_auth_token(self: "IdpTokenAuthPlugin") -> str:
         self.check_required_parameters()

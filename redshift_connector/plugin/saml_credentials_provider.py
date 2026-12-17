@@ -11,6 +11,7 @@ from redshift_connector.idp_auth_helper import IdpAuthHelper
 from redshift_connector.plugin.credential_provider_constants import SAML_RESP_NAMESPACES
 from redshift_connector.plugin.idp_credentials_provider import IdpCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
+from redshift_connector.utils.cache_key_encoder import encode_provider_key
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -200,15 +201,57 @@ class SamlCredentialsProvider(IdpCredentialsProvider):
             _logger.debug("Other Exception: %s", e)
             raise e
 
+    def get_cache_key_components(self: "SamlCredentialsProvider") -> typing.List[typing.Any]:
+        """
+        Returns the connection parameters that determine which credentials this provider
+        resolves. A cached entry may only be reused by a connection whose components all match.
+
+        Subclasses that accept additional parameters should override
+        :func:`get_plugin_specific_cache_key`, or override this method and append to the list
+        returned by ``super().get_cache_key_components()``.
+
+        :return: the credential-determining components, which may contain ``None`` entries
+        :rtype: typing.List[typing.Any]
+        """
+        # Deliberately absent: db_groups, force_lowercase, auto_create and group_federation.
+        # None of them affects which credentials are resolved - they are not part of the
+        # AssumeRoleWithSAML request and are not read back out of the resolved credential - so
+        # including them would only force connections that differ in one of them to
+        # authenticate separately. IamHelper keys db_groups, auto_create and group_federation in
+        # their own right. force_lowercase reaches that key only through the already lowercased
+        # db_groups, which is the one request value it alters.
+        return [
+            self.user_name,
+            self.password,
+            self.idp_host,
+            self.idpPort,
+            self.duration,
+            self.preferred_role,
+            # Written onto the resolved credential's metadata by get_credentials, so an entry
+            # describes the value it was asked for rather than only the assertion it came from.
+            self.db_user,
+            # region and principal are accepted by this plugin but not read by refresh(), which
+            # builds an unregioned STS client and takes the principal from the assertion. They
+            # are keyed anyway so that the key describes the whole configuration it was built
+            # from, and so a subclass that does read them is covered without having to remember
+            # to add them.
+            self.region,
+            self.principal,
+            self.ssl_insecure,
+        ]
+
+    def get_plugin_specific_cache_key(self: "SamlCredentialsProvider") -> str:
+        """
+        Returns the subclass's contribution to the credential cache key: an encoding of the
+        parameters it accepts in addition to those of this base class.
+
+        :return: the plugin-specific portion of the cache key
+        :rtype: str
+        """
+        return ""
+
     def get_cache_key(self: "SamlCredentialsProvider") -> str:
-        return "{username}{password}{idp_host}{idp_port}{duration}{preferred_role}".format(
-            username=self.user_name,
-            password=self.password,
-            idp_host=self.idp_host,
-            idp_port=self.idpPort,
-            duration=self.duration,
-            preferred_role=self.preferred_role,
-        )
+        return encode_provider_key(self, self.get_cache_key_components(), self.get_plugin_specific_cache_key())
 
     @abstractmethod
     def get_saml_assertion(self: "SamlCredentialsProvider"):

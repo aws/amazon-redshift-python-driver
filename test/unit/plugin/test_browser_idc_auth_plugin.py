@@ -110,7 +110,7 @@ def test_register_client_cache():
         "clientSecret": "mockedClientSecret",
         "clientSecretExpiresAt": time.time() + 60,
     }
-    mocked_cache_key: str = f"{idc_cred.idc_client_display_name}:{idc_cred.idc_region}:{idc_cred.listen_port}"
+    mocked_cache_key: str = idc_cred.get_register_client_cache_key()
     mocked_cache: typing.Dict[str, dict] = {
         mocked_cache_key: mocked_register_client_result,
     }
@@ -129,7 +129,7 @@ def test_register_client_cache_expired():
         "clientSecret": "expiredClientSecret",
         "clientSecretExpiresAt": time.time(),
     }
-    mocked_cache_key: str = f"{idc_cred.idc_client_display_name}:{idc_cred.idc_region}:{idc_cred.listen_port}"
+    mocked_cache_key: str = idc_cred.get_register_client_cache_key()
     mocked_cache: typing.Dict[str, dict] = {
         mocked_cache_key: mocked_client_expired_result,
     }

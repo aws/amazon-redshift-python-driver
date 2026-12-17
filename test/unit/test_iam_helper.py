@@ -23,6 +23,7 @@ from redshift_connector.plugin import (
     OktaCredentialsProvider,
     PingCredentialsProvider,
 )
+from redshift_connector.utils.credentials_cache import MAX_ENTRIES, CredentialsCache
 
 from .helpers import make_redshift_property
 
@@ -474,7 +475,20 @@ def test_get_credentials_cache_key() -> None:
 
     res_cache_key: str = IamHelper.get_credentials_cache_key(rp, None)  # type: ignore
     assert res_cache_key is not None
-    assert res_cache_key == "2;1;3,4,5;6;False;900"
+    assert len(res_cache_key) == 64
+    int(res_cache_key, 16)
+    # db_groups are sorted for the key, so the order they were supplied in does not produce a
+    # second entry, while the properties the request is built from are left as supplied.
+    assert rp.db_groups == ["4", "3", "5"]
+
+    reordered: RedshiftProperty = RedshiftProperty()
+    reordered.db_user = "2"
+    reordered.db_name = "1"
+    reordered.db_groups = ["5", "4", "3"]
+    reordered.cluster_identifier = "6"
+    reordered.auto_create = False
+
+    assert IamHelper.get_credentials_cache_key(reordered, None) == res_cache_key  # type: ignore
 
 
 def test_get_credentials_cache_key_no_db_groups() -> None:
@@ -486,7 +500,262 @@ def test_get_credentials_cache_key_no_db_groups() -> None:
 
     res_cache_key: str = IamHelper.get_credentials_cache_key(rp, None)  # type: ignore
     assert res_cache_key is not None
-    assert res_cache_key == "2;1;6;False;900"
+    assert len(res_cache_key) == 64
+    int(res_cache_key, 16)
+
+
+def _make_credentials_cache_key_properties() -> RedshiftProperty:
+    rp: RedshiftProperty = RedshiftProperty()
+    rp.db_user = "dbuser"
+    rp.user_name = "username"
+    rp.db_name = "dbname"
+    rp.db_groups = ["group_one"]
+    rp.cluster_identifier = "cluster_one"
+    rp.auto_create = False
+    rp.duration = 900
+    rp.host = "cluster-one.abc123.us-east-1.redshift.amazonaws.com"
+    rp.region = "us-east-1"
+    rp.endpoint_url = "https://redshift.us-east-1.amazonaws.com"
+    rp.credentials_provider = "redshift_connector.plugin.OktaCredentialsProvider"
+    rp.preferred_role = "arn:aws:iam::123456789012:role/role_one"
+    rp.web_identity_token = "token_one"
+    rp.role_arn = "arn:aws:iam::123456789012:role/role_one"
+    rp.role_session_name = "session_one"
+    rp.profile = "profile_one"
+    rp.access_key_id = "access_one"
+    rp.secret_access_key = "secret_one"
+    rp.session_token = "session_token_one"
+    return rp
+
+
+def test_credentials_cache_is_bounded_through_the_shared_instance() -> None:
+    """The shared cache is the bounded one, and the bound holds through the attribute itself.
+
+    Every other test here reaches it with plain dict operations, which a plain dict satisfies
+    too, so without this the attribute could be reverted to one and the suite would stay green
+    while the cache grew for the life of the process.
+    """
+    assert isinstance(IamHelper.credentials_cache, CredentialsCache)
+
+    original: typing.Dict[str, typing.Any] = dict(IamHelper.credentials_cache)
+    try:
+        IamHelper.credentials_cache.clear()
+
+        for index in range(MAX_ENTRIES + 10):
+            IamHelper.credentials_cache["key-{}".format(index)] = {"DbUser": "awsuser"}
+
+        assert len(IamHelper.credentials_cache) == MAX_ENTRIES
+    finally:
+        IamHelper.credentials_cache.clear()
+        IamHelper.credentials_cache.update(original)
+
+
+def test_get_credentials_cache_key_is_stable_for_identical_properties() -> None:
+    first: str = IamHelper.get_credentials_cache_key(_make_credentials_cache_key_properties(), None)  # type: ignore
+    second: str = IamHelper.get_credentials_cache_key(_make_credentials_cache_key_properties(), None)  # type: ignore
+
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    "parameter, alternative",
+    [
+        ("db_user", "dbuser_two"),
+        ("db_name", "dbname_two"),
+        ("db_groups", ["group_two"]),
+        ("cluster_identifier", "cluster_two"),
+        ("auto_create", True),
+        ("duration", 1800),
+        ("host", "cluster-two.abc123.us-east-1.redshift.amazonaws.com"),
+        ("is_cname", True),
+        ("region", "us-west-2"),
+        ("endpoint_url", "https://redshift.us-west-2.amazonaws.com"),
+        ("group_federation", True),
+        ("credentials_provider", "redshift_connector.plugin.PingCredentialsProvider"),
+        ("preferred_role", "arn:aws:iam::123456789012:role/role_two"),
+        ("web_identity_token", "token_two"),
+        ("role_arn", "arn:aws:iam::123456789012:role/role_two"),
+        ("role_session_name", "session_two"),
+        ("profile", "profile_two"),
+        ("access_key_id", "access_two"),
+        ("secret_access_key", "secret_two"),
+        ("session_token", "session_token_two"),
+    ],
+)
+def test_get_credentials_cache_key_covers_parameter(parameter: str, alternative: typing.Any) -> None:
+    baseline_properties: RedshiftProperty = _make_credentials_cache_key_properties()
+    varied_properties: RedshiftProperty = _make_credentials_cache_key_properties()
+    setattr(varied_properties, parameter, alternative)
+
+    baseline: str = IamHelper.get_credentials_cache_key(baseline_properties, None)  # type: ignore
+    varied: str = IamHelper.get_credentials_cache_key(varied_properties, None)  # type: ignore
+
+    assert varied != baseline
+
+
+def _make_serverless_credentials_cache_key_properties() -> RedshiftProperty:
+    rp: RedshiftProperty = _make_credentials_cache_key_properties()
+    rp.is_serverless = True
+    rp.serverless_acct_id = "123456789012"
+    rp.serverless_work_group = "workgroup_one"
+    return rp
+
+
+@pytest.mark.parametrize(
+    "parameter, alternative",
+    [
+        ("serverless_acct_id", "210987654321"),
+        ("serverless_work_group", "workgroup_two"),
+    ],
+)
+def test_get_credentials_cache_key_covers_serverless_parameter(parameter: str, alternative: typing.Any) -> None:
+    """On the serverless path the account id and workgroup scope the request."""
+    baseline_properties: RedshiftProperty = _make_serverless_credentials_cache_key_properties()
+    varied_properties: RedshiftProperty = _make_serverless_credentials_cache_key_properties()
+    setattr(varied_properties, parameter, alternative)
+
+    baseline: str = IamHelper.get_credentials_cache_key(baseline_properties, None)  # type: ignore
+    varied: str = IamHelper.get_credentials_cache_key(varied_properties, None)  # type: ignore
+
+    assert varied != baseline
+
+
+def test_get_credentials_cache_key_distinguishes_serverless_from_provisioned() -> None:
+    """The flag decides which API is called, so it has to key on its own.
+
+    The serverless account id and the cluster identifier occupy the same slot in the key, so
+    they are held equal here and the workgroup is left unset. The flag is then the only thing
+    that moves, which is what makes this fail if it were dropped from the key.
+    """
+    provisioned: RedshiftProperty = _make_credentials_cache_key_properties()
+    provisioned.serverless_acct_id = provisioned.cluster_identifier
+    provisioned.serverless_work_group = None
+
+    serverless: RedshiftProperty = _make_credentials_cache_key_properties()
+    serverless.serverless_acct_id = serverless.cluster_identifier
+    serverless.serverless_work_group = None
+    serverless.is_serverless = True
+
+    assert provisioned._is_serverless is False
+    assert serverless._is_serverless is True
+
+    assert IamHelper.get_credentials_cache_key(serverless, None) != IamHelper.get_credentials_cache_key(  # type: ignore
+        provisioned, None  # type: ignore
+    )
+
+
+def test_get_credentials_cache_key_covers_user_name_when_no_db_user_is_set() -> None:
+    """user_name stands in for db_user in the request, so it keys when db_user is absent."""
+    baseline: RedshiftProperty = _make_credentials_cache_key_properties()
+    baseline.db_user = None
+
+    varied: RedshiftProperty = _make_credentials_cache_key_properties()
+    varied.db_user = None
+    varied.user_name = "username_two"
+
+    assert IamHelper.get_credentials_cache_key(baseline, None) != IamHelper.get_credentials_cache_key(  # type: ignore
+        varied, None  # type: ignore
+    )
+
+
+def test_get_credentials_cache_key_covers_the_providers_own_key() -> None:
+    rp: RedshiftProperty = _make_credentials_cache_key_properties()
+
+    first_provider = MagicMock()
+    first_provider.get_cache_key.return_value = "key_one"
+    second_provider = MagicMock()
+    second_provider.get_cache_key.return_value = "key_two"
+
+    assert IamHelper.get_credentials_cache_key(rp, first_provider) != IamHelper.get_credentials_cache_key(
+        rp, second_provider
+    )
+
+
+def test_get_credentials_cache_key_is_unambiguous_across_adjacent_parameters() -> None:
+    """A value may contain the separator a joined key would use, so the boundary cannot move."""
+    first: RedshiftProperty = _make_credentials_cache_key_properties()
+    first.db_user = "ab"
+    first.db_name = "c"
+
+    second: RedshiftProperty = _make_credentials_cache_key_properties()
+    second.db_user = "a"
+    second.db_name = "bc"
+
+    third: RedshiftProperty = _make_credentials_cache_key_properties()
+    third.db_user = "a;b"
+    third.db_name = "c"
+
+    fourth: RedshiftProperty = _make_credentials_cache_key_properties()
+    fourth.db_user = "a"
+    fourth.db_name = "b;c"
+
+    keys: typing.Set[str] = {
+        IamHelper.get_credentials_cache_key(properties, None)  # type: ignore
+        for properties in (first, second, third, fourth)
+    }
+
+    assert len(keys) == 4
+
+
+@pytest.mark.parametrize("absent", [None, ""])
+def test_get_credentials_cache_key_distinguishes_an_empty_parameter_from_an_absent_one(
+    absent: typing.Optional[str],
+) -> None:
+    """Every parameter holds its position, so an adjacent pair cannot trade values.
+
+    ``web_identity_token`` and ``role_arn`` are adjacent in the key and both optional. A key
+    that dropped the unset one would let the set value slide into the other's position and give
+    these two requests one entry.
+    """
+    token_set: RedshiftProperty = _make_credentials_cache_key_properties()
+    token_set.web_identity_token = "shared"
+    token_set.role_arn = absent
+
+    role_set: RedshiftProperty = _make_credentials_cache_key_properties()
+    role_set.web_identity_token = absent
+    role_set.role_arn = "shared"
+
+    assert IamHelper.get_credentials_cache_key(token_set, None) != IamHelper.get_credentials_cache_key(  # type: ignore
+        role_set, None  # type: ignore
+    )
+
+
+def test_get_credentials_cache_key_distinguishes_an_empty_value_from_an_unset_one() -> None:
+    """An empty string and an absent value are different requests, so they key differently."""
+    unset: RedshiftProperty = _make_credentials_cache_key_properties()
+    unset.role_arn = None
+
+    empty: RedshiftProperty = _make_credentials_cache_key_properties()
+    empty.role_arn = ""
+
+    keys: typing.Set[str] = {
+        IamHelper.get_credentials_cache_key(_make_credentials_cache_key_properties(), None),  # type: ignore
+        IamHelper.get_credentials_cache_key(unset, None),  # type: ignore
+        IamHelper.get_credentials_cache_key(empty, None),  # type: ignore
+    }
+
+    assert len(keys) == 3
+
+
+def test_get_credentials_cache_key_retains_no_credential_in_clear() -> None:
+    rp: RedshiftProperty = _make_credentials_cache_key_properties()
+    key: str = IamHelper.get_credentials_cache_key(rp, None)  # type: ignore
+
+    for secret in ("token_one", "secret_one", "session_token_one", "access_one"):
+        assert secret not in key
+
+
+def test_get_credentials_cache_key_distinguishes_db_group_boundaries() -> None:
+    """Group names are keyed as a sequence, so a comma in one does not merge two groups."""
+    joined: RedshiftProperty = _make_credentials_cache_key_properties()
+    joined.db_groups = ["a,b"]
+
+    separate: RedshiftProperty = _make_credentials_cache_key_properties()
+    separate.db_groups = ["a", "b"]
+
+    assert IamHelper.get_credentials_cache_key(joined, None) != IamHelper.get_credentials_cache_key(  # type: ignore
+        separate, None  # type: ignore
+    )
 
 
 @mock.patch("boto3.client.get_cluster_credentials")
