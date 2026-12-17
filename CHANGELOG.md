@@ -1,6 +1,12 @@
 Changelog
 =========
 
+v2.2.1 (2026-12-16)
+-------------------
+- Hardened the credentials cache to scope cached credentials to each connection's full identity provider configuration. The cache now holds up to 256 entries and evicts the least recently used entry when it's full. The driver also sends db_groups in the order you specify.
+- Hardened redaction of authentication values in identity provider plugin debug logs and error messages.
+
+
 v2.2.0 (2026-10-09)
 -------------------
 - Behavior change: Changed the default value of sslmode from verify-ca to verify-full. In addition to validating the certificate chain, the driver now checks that the server certificate matches the host name it connected to. If sslmode is not set and the host name doesn't match, the driver logs a warning and still connects, so existing connections keep working while you migrate. If sslmode=verify-full is set explicitly, a mismatch still fails the connection. A future release will fail the connection on a mismatch in both cases.
