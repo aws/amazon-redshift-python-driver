@@ -7,6 +7,10 @@ from redshift_connector.plugin.credential_provider_constants import okta_headers
 from redshift_connector.plugin.saml_credentials_provider import SamlCredentialsProvider
 from redshift_connector.redshift_property import RedshiftProperty
 from redshift_connector.utils.cache_key_encoder import encode_cache_key
+from redshift_connector.utils.logging_utils import (
+    mask_sensitive_url_parameters,
+    redact_sensitive_url_parameters,
+)
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
@@ -128,38 +132,57 @@ class OktaCredentialsProvider(SamlCredentialsProvider):
         url: str = "https://{host}/home/{app_name}/{app_id}?onetimetoken={session_token}".format(
             host=self.idp_host, app_name=self.app_name, app_id=self.app_id, session_token=okta_session_token
         )
-        _logger.debug("OktaAWSAppUrl: %s", url)
-        self.validate_url(url)
+        # onetimetoken is a credential; mask the URL anywhere it could be logged or raised.
+        secret_values: typing.Tuple[str, ...] = (okta_session_token,)
+        safe_url: str = mask_sensitive_url_parameters(url, secret_values)
+        _logger.debug("OktaAWSAppUrl: %s", safe_url)
+
+        # Every error below is raised after its except block has exited, so the exception
+        # carrying the unmasked URL is neither __cause__ nor __context__ of what the caller sees.
+        error_message: typing.Optional[str] = None
+        try:
+            self.validate_url(url)
+        except InterfaceError:
+            error_message = "URI: {} is an invalid web address".format(safe_url)
+        if error_message is not None:
+            raise InterfaceError(error_message)
 
         try:
             _logger.debug(
-                "Issuing request for SAML assertion to Okta IdP using uri=%s verify=%s", url, self.do_verify_ssl_cert()
+                "Issuing request for SAML assertion to Okta IdP using uri=%s verify=%s",
+                safe_url,
+                self.do_verify_ssl_cert(),
             )
-            response: "requests.Response" = requests.get(url, verify=self.do_verify_ssl_cert())
+            # The HTTP client logs request URLs: connectionpool logs the request line, retry logs
+            # the URL it is retrying, and connection logs it when response headers cannot be
+            # parsed. Mask all three for the call.
+            with redact_sensitive_url_parameters(
+                "urllib3.connectionpool", "urllib3.util.retry", "urllib3.connection", secret_values=secret_values
+            ):
+                response: "requests.Response" = requests.get(url, verify=self.do_verify_ssl_cert())
             _logger.debug("Response code: %s", response.status_code)
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
-            _logger.debug(
-                "Request for SAML assertion from Okta was unsuccessful. Please verify connection properties are correct. {}".format(
-                    str(e)
-                )
+            # A requests exception message embeds the full request URL, so it carries the
+            # session token irrespective of log level.
+            error_message = "Request for SAML assertion from Okta was unsuccessful. Please verify connection properties are correct. {}".format(
+                mask_sensitive_url_parameters(e, secret_values)
             )
-            raise InterfaceError(e)
         except requests.exceptions.Timeout as e:
-            _logger.debug(
-                "A timeout occurred when requesting SAML assertion from Okta. Please verify connection properties are correct."
+            error_message = "A timeout occurred when requesting SAML assertion from Okta. Please verify connection properties are correct. {}".format(
+                mask_sensitive_url_parameters(e, secret_values)
             )
-            raise InterfaceError(e)
         except requests.exceptions.TooManyRedirects as e:
-            _logger.debug(
-                "A error occurred when requesting SAML assertion from Okta. Please verify connection properties are correct."
+            error_message = "A error occurred when requesting SAML assertion from Okta. Please verify connection properties are correct. {}".format(
+                mask_sensitive_url_parameters(e, secret_values)
             )
-            raise InterfaceError(e)
         except requests.exceptions.RequestException as e:
-            _logger.debug(
-                "A unknown error occurred when requesting SAML assertion from Okta. Please verify connection properties are correct."
+            error_message = "A unknown error occurred when requesting SAML assertion from Okta. Please verify connection properties are correct. {}".format(
+                mask_sensitive_url_parameters(e, secret_values)
             )
-            raise InterfaceError(e)
+        if error_message is not None:
+            _logger.debug(error_message)
+            raise InterfaceError(error_message)
 
         text: str = response.text
         _logger.debug("Length of response from Okta with SAML response %s", len(response.content))

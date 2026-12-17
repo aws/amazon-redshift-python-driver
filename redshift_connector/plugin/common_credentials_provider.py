@@ -63,7 +63,10 @@ class CommonCredentialsProvider(INativePlugin, IdpCredentialsProvider):
 
     def refresh(self: "CommonCredentialsProvider") -> None:
         auth_token: str = self.get_auth_token()
-        _logger.debug("auth token: {}".format(auth_token))
+        # The auth token is the bearer credential used to authenticate to Amazon Redshift, so
+        # log only that one was returned and how long it is. The length guard is inline
+        # because this runs before the None check below.
+        _logger.debug("auth token retrieved: length=%s", len(auth_token) if auth_token else 0)
 
         if auth_token is None:
             raise InterfaceError("IdC authentication failed : An error occurred during the request.")
